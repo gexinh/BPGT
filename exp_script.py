@@ -15,6 +15,7 @@ import argparse
 
 import warnings
 warnings.filterwarnings("ignore", category=FutureWarning)
+inter_region = False
 
 os.environ["OMP_NUM_THREADS"] = "6"  # 设置OpenMP计算库的线程数
 os.environ["MKL_NUM_THREADS"] = "6"  # 设置MKL-DNN CPU加速库的线程数。
@@ -27,6 +28,8 @@ from utils.file_utils import param_selection
 
 import pandas as pd
 import re
+
+from utils.model_selection import PAPER_BACKBONES, PAPER_GRAPH_MODULES
 
 parser = argparse.ArgumentParser()
 
@@ -43,18 +46,25 @@ parser.add_argument('--mix_list', type=list, default=None, nargs='+', help='1234
 
 parser.add_argument('--mode', type=str, choices=['train', 'infer'], default='train', 
                         help='the mode of implementing models')
+parser.add_argument('--traverse', action='store_true', default=False,
+                    help='disable DDP and traverse the configured search space')
 
 parser.add_argument('--label_category', type=str, 
                     default='oncokb',
                     choices=['cancer_driven','oncokb','subtype'])
 
-parser.add_argument('--backbone', type=str, choices=['deephis', 'geneh', 'sa_mil','hipt','trans_mil','kat'], 
-                    default='trans_mil',
-                    help='exp model')
+parser.add_argument('--backbone', type=str, choices=[
+                    'genehe-ve', 'geneh-ve', 'genehe', 'geneh',
+                    'deephis-ve', 'deephis',
+                    'att-ve', 'att_mil', 'abmil',
+                    'trans-ve', 'trans_mil',
+                    'kat', 'hipt', 'sa_mil'], 
+                    default='trans-ve',
+                    help='visual extractor backbone')
 
-parser.add_argument('--graph_module', type=str, choices=['gcn', 'transformer','graphormer', 'geneformer_v2','mlp','mcat'], 
-                    default='geneformer', 
-                    help='the approach of using graph convolutional network')    
+parser.add_argument('--graph_module', type=str, choices=['bpgt', 'gcn', 'graph_transformer','graphormer', 'geneformer', 'geneformer_v2','mlp','mcat'], 
+                    default='bpgt', 
+                    help='gene encoder module')    
 
 parser.add_argument('--word_embedd_model', default='biobert', choices=['biobert','clinical_bert','pubmed_bert','scibert','none'], help='Choose Bert ')
 
@@ -212,7 +222,6 @@ default_params = copy.deepcopy(params)
 """ Script with Argparser to implement scrpits with different modes
 """
 if __name__ =='__main__':
-    print(os.getpid())
     args = parser.parse_args()
 
     if args.traverse == True:
@@ -238,47 +247,43 @@ if __name__ =='__main__':
 
 
     default_params = copy.deepcopy(params)
-    params_dict = {'graph_module': [args.graph_module]}
-    if args.traverse == False:
-        count = 0
-        for i, (param, setting_list) in enumerate(params_dict.items()):
-            for val in setting_list:
-                #reset
-                params = copy.deepcopy(default_params)
-                
-                params.dict[param] = val
+    if args.traverse:
+        experiment_grid = [
+            {'model': backbone, 'graph_module': graph_module}
+            for backbone in PAPER_BACKBONES
+            for graph_module in PAPER_GRAPH_MODULES
+        ]
+    else:
+        experiment_grid = [{'model': args.backbone, 'graph_module': args.graph_module}]
 
-                for j, k in enumerate(params.__dict__):
-                    v = params.__dict__[k]
-                    args.__dict__[k] = v
-                gene_list, args = param_selection(args)
+    for setting in experiment_grid:
+        params = copy.deepcopy(default_params)
 
-                # create a pandas
-                summary_path =  os.path.join(args.results_dir, 'summary.csv'.format(args.model_type, args.data, args.region)) 
-                start_train_flag = False
+        for param, val in setting.items():
+            params.dict[param] = val
 
-                if not os.path.exists(summary_path):
-                    df = pd.DataFrame(columns=['data','label','cancer','gene space', 'backbone', 
-                                    'hyper-parameters',
-                                    'train_PR', 'val_PR', 'test_PR','train_f1', 'val_f1', 'test_f1o', 
-                                    'train','val','test',
-                                    ])
-                else:
-                    df = pd.read_csv(summary_path, index_col=0)
-                start_point = len(df)
+        for j, k in enumerate(params.__dict__):
+            v = params.__dict__[k]
+            args.__dict__[k] = v
+        gene_list, args = param_selection(args)
 
-                count = start_point
-                cur_ind = count
-                # cur_ind = start_point-1 + count
-                col = df.columns.values.tolist()
-                new_row = {key:0 for key in col}
-                df = df.append(new_row, ignore_index=True)
+        summary_path = os.path.join(args.results_dir, 'summary.csv')
+        if not os.path.exists(summary_path):
+            df = pd.DataFrame(columns=['data','label','cancer','gene space', 'backbone',
+                            'hyper-parameters',
+                            'train_PR', 'val_PR', 'test_PR','train_f1', 'val_f1', 'test_f1o',
+                            'train','val','test',
+                            ])
+        else:
+            df = pd.read_csv(summary_path, index_col=0)
 
-                df.iloc[cur_ind, 0:5] = [args.data, args.s+'_'+args.atr, args.region, len(gene_list), args.model_type]
-                df.iloc[cur_ind, 5] = param + ': ' + str(val)        
+        cur_ind = len(df)
+        new_row = {key: 0 for key in df.columns.values.tolist()}
+        df = df.append(new_row, ignore_index=True)
 
-                path = args.results_dir
-                result = caLL_script_with_args(path, params, count)
- 
-                df.iloc[cur_ind, 6:] = result
-                df.to_csv(summary_path)
+        df.iloc[cur_ind, 0:5] = [args.data, args.s+'_'+args.atr, args.region, len(gene_list), args.model]
+        df.iloc[cur_ind, 5] = ', '.join(f'{key}: {value}' for key, value in setting.items())
+
+        result = caLL_script_with_args(args.results_dir, params, cur_ind)
+        df.iloc[cur_ind, 6:] = result
+        df.to_csv(summary_path)

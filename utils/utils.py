@@ -236,23 +236,88 @@ class AverageMeter(object):
         self.avg = self.sum / self.count
 
 
-# comparative multi-label loss
-nINF = -100
-class comparative_multi_label_loss(nn.Module):
+MASKED_LOGIT = -100.0
+
+
+def multilabel_categorical_crossentropy(y_pred, y_true):
+    """Multi-label categorical cross entropy over raw logits."""
+    y_pred = (1 - 2 * y_true) * y_pred
+    y_pred_neg = y_pred - y_true * 1e12
+    y_pred_pos = y_pred - (1 - y_true) * 1e12
+    zeros = torch.zeros_like(y_pred[..., :1])
+    y_pred_neg = torch.cat((y_pred_neg, zeros), dim=-1)
+    y_pred_pos = torch.cat((y_pred_pos, zeros), dim=-1)
+    neg_loss = torch.logsumexp(y_pred_neg, dim=-1)
+    pos_loss = torch.logsumexp(y_pred_pos, dim=-1)
+    return neg_loss + pos_loss
+
+
+class ComparativeMultiLabelLoss(nn.Module):
+    """Comparative multi-label loss used by the BPGT label decoder.
+
+    It compares hard positive and negative logits within each sample, matching
+    the paper's objective of separating mutated and non-mutated gene profiles.
+    """
+
+    def __init__(self, positive_temperature=4.0, negative_temperature=1.0):
+        super().__init__()
+        self.positive_temperature = positive_temperature
+        self.negative_temperature = negative_temperature
+
+    def forward(self, logits, targets):
+        class_mask = (targets > 0).any(dim=0)
+        sample_mask = (targets > 0).any(dim=1)
+
+        positive_mask = targets.masked_fill(targets <= 0, MASKED_LOGIT)
+        positive_mask = positive_mask.masked_fill(targets > 0, 0.0)
+        positive_logits = torch.logsumexp(
+            -logits / self.positive_temperature + positive_mask,
+            dim=1,
+        ).mul(self.positive_temperature)[sample_mask]
+
+        negative_mask = targets.masked_fill(targets != 0, MASKED_LOGIT)
+        negative_mask = negative_mask.masked_fill(targets == 0, 0.0)
+        negative_logits = torch.logsumexp(
+            logits / self.negative_temperature + negative_mask,
+            dim=1,
+        ).mul(self.negative_temperature)[sample_mask]
+
+        if positive_logits.numel() == 0:
+            return logits.sum() * 0.0
+        return F.softplus(negative_logits + positive_logits).mean()
+
+
+class TwoWayLoss(ComparativeMultiLabelLoss):
+    """Compatibility name used by the full omics prototype."""
+
+    def __init__(self, Tp=4.0, Tn=1.0):
+        super().__init__(positive_temperature=Tp, negative_temperature=Tn)
+
+
+class comparative_multi_label_loss(ComparativeMultiLabelLoss):
+    """Backward-compatible alias for old training scripts."""
+
     def __init__(self, margin=4.0):
-        super(comparative_multi_label_loss, self).__init__()
-        self.margin = margin
+        super().__init__(positive_temperature=margin, negative_temperature=1.0)
 
-    def forward(self, x, y):
-        class_mask = (y > 0).any(dim=0)
-        sample_mask = (y > 0).any(dim=1)
 
-        # Calculate hard positive/negative logits
-        pmask = y.masked_fill(y <= 0, nINF).masked_fill(y > 0, float(0.0))
-        plogit_class = torch.logsumexp(-x/self.margin + pmask, dim=0).mul(self.margin)[class_mask]
-        plogit_sample = torch.logsumexp(-x/self.margin + pmask, dim=1).mul(self.margin)[sample_mask]
-    
-        nmask = y.masked_fill(y != 0, nINF).masked_fill(y == 0, float(0.0))
-        nlogit_class = torch.logsumexp(x + nmask, dim=0)[class_mask]
-        nlogit_sample = torch.logsumexp(x + nmask, dim=1)[sample_mask]
-        return torch.nn.functional.softplus(nlogit_sample + plogit_sample).mean()
+def normalize(mx):
+    """Row-normalize a dense or scipy sparse matrix."""
+    import scipy.sparse as sp
+
+    mx = sp.csr_matrix(mx)
+    rowsum = np.array(mx.sum(1))
+    r_inv = np.power(rowsum, -1).flatten()
+    r_inv[np.isinf(r_inv)] = 0.0
+    return sp.diags(r_inv).dot(mx)
+
+
+def sparse_mx_to_torch_sparse_tensor(sparse_mx):
+    """Convert a scipy sparse matrix to a torch sparse tensor."""
+    sparse_mx = sparse_mx.tocoo().astype(np.float32)
+    indices = torch.from_numpy(
+        np.vstack((sparse_mx.row, sparse_mx.col)).astype(np.int64)
+    )
+    values = torch.from_numpy(sparse_mx.data)
+    shape = torch.Size(sparse_mx.shape)
+    return torch.sparse.FloatTensor(indices, values, shape)

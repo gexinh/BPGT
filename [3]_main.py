@@ -52,25 +52,32 @@ def get_args_parser():
                     help="Experiment directory containing params.json")
     # TODO: model selection
     parser.add_argument('--learnable_embedd', default=0,type=int,help='if is learnable')
-    parser.add_argument('--word_embedd_model', default='biobert', choices=['biobert','clinical_bert','pubmed_bert','scibert'], help='Choose Bert ')
-    parser.add_argument('--model', type=str, choices=['deephis-ve', 'genehe-ve', 'att_mil', 'sa_mil','hipt','trans_mil','kat'], default='trans_mil', 
+    parser.add_argument('--word_embedd_model', default='biobert', choices=['biobert','clinical_bert','pubmed_bert','scibert','one_hot','none'], help='Choose Bert ')
+    parser.add_argument('--model', type=str, choices=[
+        'genehe-ve', 'geneh-ve', 'genehe', 'geneh',
+        'deephis-ve', 'deephis',
+        'att-ve', 'att_mil', 'abmil',
+        'trans-ve', 'trans_mil',
+        'kat', 'hipt', 'sa_mil',
+    ], default='trans-ve', 
                         help='exp model')
 
     parser.add_argument('--mode', type=str, choices=['train', 'infer'], default='train', 
                         help='the mode of implementing models')
 
     parser.add_argument('--pretrained_model', choices = ['dino', 'resnet', 'incep','hipt'], default='dino', help='choose pretrained model')
-    parser.add_argument('--downstream_model', choices = ['attention', 'wsl', 'mlp', 'ml_decoder','geneh','deephis'], default='wsl', 
+    parser.add_argument('--downstream_model', choices = ['attention', 'wsl', 'mlp', 'ml_decoder','exp_pipe','geneh','deephis'], default='wsl', 
                         help='choose the downstream model, including attention or weakly supervised learnig for binary classification and MLP or multi-label decoder for multi-label classification')
     parser.add_argument('--agg', choices = ['att', 'mean', 'max'], default='att', help='choose the method of patch aggregation method for binary classification')
 
-    parser.add_argument('--model_size', type=str, choices=['1024_small', '1024_big','1024_min', 'dino', 'dino_b','dino_s','dino_ss', 'hipt'], default='dino_b', help='size of model, does not affect mil')
+    parser.add_argument('--model_size', type=str, choices=['1024_small', '1024_big','1024_min', 'dino', 'dino_b','dino_s','dino_ss', 'hipt', 'hipt_att'], default='dino_b', help='size of model, does not affect mil')
     parser.add_argument('--model_type', type=str, choices=['multi_label', 'binary_cls', 'clam', 'att-gate','att_ml'], default='att_ml', 
                         help='type of model (default: binary classification, multi-label classification, or multi-instance learning)')
     parser.add_argument('--loss', type=str, choices=['focal', 'ce', 'cb'], default='ce', help='model loss')
         #TODO: for multi-label task
-    parser.add_argument('--graph_module', type=str, choices=['gcn','graph_transformer', 'bpgt','mlp','mcat'], default='gcn', help='the approach of using graph convolutional network')    
-    parser.add_argument('--agg_method', choices = ['att', 'trans_mil','kat', 'hipt','sa_mil'], default='att', help='choose the method of patch aggregation method for ML decoder')
+    parser.add_argument('--graph_module', type=str, choices=['gcn','graph_transformer', 'bpgt','mlp','mcat'], default='bpgt', help='gene encoder module')    
+    parser.add_argument('--graph_connect', type=str, choices=['forward','bypass','abandon'], default='forward', help='gene encoder connection mode')
+    parser.add_argument('--agg_method', choices = ['att', 'dense', 'self_att', 'abmil', 'trans_mil', 'hipt', 'sa_mil', 'kat'], default='att', help='visual extractor aggregation method')
     parser.add_argument('--decoder_layer', type=int, default=1, help='number of multi-label decoder`s layer (default: 1)')
     parser.add_argument('--encoder_layer', type=int, default=1, help='number of transformer encoder`s layer (default: 1)')
 
@@ -147,6 +154,10 @@ for j, k in enumerate(params.__dict__):
     args.__dict__[k] = v     
 
 args.mix_list = list(params.mix_list) if params.mix_list is not None else params.mix_list
+args.graph_connect = getattr(args, 'graph_connect', getattr(args, 'gcn', 'forward'))
+args.gcn = args.graph_connect
+args.weight_adj = getattr(args, 'weight_adj', True)
+args.num_graph_layer = getattr(args, 'num_graph_layer', 2)
 
 if not args.if_ddp:
     os.environ['CUDA_VISIBLE_DEVICES'] = str(args.gpu)
@@ -249,14 +260,48 @@ if args.data == 'tcga':
 else:
     graph_atr = args.region
 
-select_gene = pd.read_csv(graph_dir + graph_atr +'_gene_list.csv',index_col=0).to_numpy().squeeze().tolist()
+gene_list_path = os.path.join(graph_dir, graph_atr + '_gene_list.csv')
+gene_list = pd.read_csv(gene_list_path,index_col=0).to_numpy().squeeze().tolist()
+select_gene = gene_list
+
+if not os.path.exists(args.csv_path) and hasattr(args, 'csv_1_path') and os.path.exists(args.csv_1_path):
+    args.csv_path = args.csv_1_path
+
+if args.model_type == 'att_ml':
+    if_select = bool(args.if_select) if args.specific_region else False
+    modify_path = args.csv_path[:-4] + ('m_.csv' if if_select else 'm.csv')
+
+    if not os.path.exists(modify_path):
+        label_df = pd.read_csv(args.csv_path)
+        columns_list = label_df.columns.values.tolist()
+        if if_select:
+            selected_list = [i for i in range(args.start_ind)]
+            selected_list.extend([columns_list.index(i) for i in select_gene if i in columns_list])
+            f_df = label_df.iloc[:, selected_list]
+        elif len(gene_list) >= len(columns_list[args.start_ind:]):
+            f_df = label_df
+        else:
+            selected_list = [i for i in range(args.start_ind)]
+            selected_list.extend([columns_list.index(i) for i in gene_list if i in columns_list])
+            f_df = label_df.iloc[:, selected_list]
+
+        zero_row_ind = f_df.iloc[:,args.start_ind:].any(axis=1)
+        f_df['non_mutation'] = 1 - zero_row_ind.astype(float)
+        f_df.to_csv(modify_path, index=False)
+    else:
+        f_df = pd.read_csv(modify_path)
+
+    args.df = f_df
+    select_gene = f_df.columns.values.tolist()[args.start_ind:-1]
+else:
+    modify_path = args.csv_path
 
 
 """ preprocess for knowledge graph matrixs
 """
 import networkx as nx
-adj = pd.read_csv(graph_dir + graph_atr+'_adj.csv',index_col=0)
-w_adj = pd.read_csv(graph_dir + graph_atr+'_w_adj.csv',index_col=0)
+adj = pd.read_csv(os.path.join(graph_dir, graph_atr + '_adj.csv'),index_col=0)
+w_adj = pd.read_csv(os.path.join(graph_dir, graph_atr + '_w_adj.csv'),index_col=0)
 
 adj = adj.loc[select_gene,select_gene]
 w_adj = w_adj.loc[select_gene, select_gene]
@@ -274,8 +319,17 @@ else:
 from scipy.sparse import csgraph
 from utils.utils import normalize
 import scipy.sparse as sp
+adj_mx = np.asarray(adj_mx, dtype=np.float32)
+adj_mx = np.pad(adj_mx, ((0, 1), (0, 1)), mode='constant')
+args.un_adj = torch.tensor(adj_mx, dtype=torch.float32)
+
 # add self loop for the zero entry on the diagnal line
-adj_mx = normalize(adj_mx + np.diag(np.max(adj_mx,axis=0).tolist()[0]) + sp.eye(adj_mx.shape[0]))
+adj_diag = np.asarray(np.max(adj_mx, axis=0)).reshape(-1)
+adj_mx = normalize(adj_mx + np.diag(adj_diag) + sp.eye(adj_mx.shape[0]))
+adj_mx = adj_mx.toarray() if hasattr(adj_mx, 'toarray') else np.asarray(adj_mx)
+for i in range(adj_mx.shape[0]):
+    if (adj_mx[i, :] == 0).all():
+        adj_mx[i, i] = 1
 
 # to tensor
 adj_mx = torch.tensor(adj_mx,dtype=torch.float32)
@@ -320,21 +374,21 @@ else:
 
 """ processed data list
 """
-args.list_dir = './data/processed data'
+args.list_dir = './data'
 
 
 """ load word embedding  
 """
 from utils.utils import load_embedd
 model_name = args.word_embedd_model
-if model_name != 'one_hot':
+if model_name not in ['one_hot', 'none']:
     # save_path = os.path.join(args.list_dir+'/list', 'model_{}_encoded_gene_card_embed.h5'.format(model_name))
     save_path = os.path.join(args.list_dir+'/list','{}_{}_model_{}_encoded_gene_card_embed.h5'.format(args.data, args.label_category, model_name))
     word_list = select_gene
     word_embedd = load_embedd(save_path, word_list, covert_pt=True)
 
     # add a row with average pooling for 'non-mutation' node
-    add_row = torch.sum(word_embedd,dim=0,keepdim=True)
+    add_row = torch.mean(word_embedd,dim=0,keepdim=True)
     args.word_embedd = torch.cat( (word_embedd, add_row), dim=0)
 else:
     args.word_embedd = None
@@ -342,7 +396,7 @@ else:
 """ load gene index dict, which is used for gene-wise metric evaluation.
 """
 import json
-with open(args.list_dir+'/list/gene_dict_.json', 'r') as fp:
+with open(os.path.join(args.list_dir, 'list', 'gene_dict_.json'), 'r') as fp:
    args.gene_dict = json.load(fp)
 
 
@@ -360,7 +414,10 @@ os.makedirs(args.results_dir, exist_ok=True)
 
 
 # split dir
-args.split_dir = os.path.join(args.data_root_dir + args.add_path+'/splits', args.task+'_{}'.format(int(args.label_frac*100)))
+split_name = args.task + '_{}'.format(int(args.label_frac*100))
+split_dir_with_folder = os.path.join(args.data_root_dir + args.add_path, 'splits', split_name)
+split_dir_flat = os.path.join(args.data_root_dir + args.add_path, split_name)
+args.split_dir = split_dir_with_folder if os.path.isdir(split_dir_with_folder) else split_dir_flat
 print('split_dir: ', args.split_dir)
 assert os.path.isdir(args.split_dir)
 settings.update({'split_dir': args.split_dir})

@@ -54,7 +54,7 @@ class KernelAttention(nn.Module):
         # information summary flow (ISF) -- Eq.2
         dots = einsum('b h i d, b h j d -> b h i j', t_q, k_k) * self.scale
         if att_mask is not None:
-            dots = dots.masked_fill(att_mask, torch.tensor(-1e9))
+            dots = dots.masked_fill(att_mask, dots.new_tensor(-1e9))
         attn = self.attend(dots)* krd.permute(0,1,3,2)
         att_out = einsum('b h i j, b h j d -> b h i d', attn, k_v)
         att_out = rearrange(att_out, 'b h n d -> b n (h d)')
@@ -62,7 +62,7 @@ class KernelAttention(nn.Module):
         # information distribution flow (IDF) -- Eq.3
         k_dots = einsum('b h i d, b h j d -> b h i j', k_q, t_k) * self.scale
         if att_mask is not None:
-            k_dots = k_dots.masked_fill(att_mask.permute(0,1,3,2), torch.tensor(-1e9))
+            k_dots = k_dots.masked_fill(att_mask.permute(0,1,3,2), k_dots.new_tensor(-1e9))
         k_attn = self.attend(k_dots) * krd
         k_out = einsum('b h i j, b h j d -> b h i d', k_attn, t_v)
         k_out = rearrange(k_out, 'b h n d -> b n (h d)')
@@ -70,7 +70,7 @@ class KernelAttention(nn.Module):
         # classification token -- Eq.4
         c_dots = einsum('b h i d, b h j d -> b h i j', c_q, k_k) * self.scale
         if att_mask is not None:
-            c_dots = c_dots.masked_fill(att_mask[:,:,:1], torch.tensor(-1e9))
+            c_dots = c_dots.masked_fill(att_mask[:,:,:1], c_dots.new_tensor(-1e9))
         c_attn = self.attend(c_dots)
         c_out = einsum('b h i j, b h j d -> b h i d', c_attn, k_v)
         c_out = rearrange(c_out, 'b h n d -> b n (h d)')

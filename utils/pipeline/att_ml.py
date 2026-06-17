@@ -179,6 +179,18 @@ def region_select_concatenage(region_list, label, label_vector, label_set):
     else:
         label_set[region] = np.concatenate((label_set[region], label_vector.detach().cpu().numpy()),axis=0)
     return  label_set
+
+
+def unpack_wsi_batch(batch, device):
+    if len(batch) == 3:
+        data, label, coords = batch
+        coords = coords.to(device)
+        if coords.size(0) == 1:
+            coords = coords.squeeze(0)
+    else:
+        data, label = batch
+        coords = None
+    return data, label, coords
     
 
 def train_loop(args, epoch, model, loader, optimizer, 
@@ -210,8 +222,9 @@ def train_loop(args, epoch, model, loader, optimizer,
 
     print('\n')
     print('Epoch: {}'.format(epoch))
-    for batch_idx, (data, label) in enumerate(loader):
+    for batch_idx, batch in enumerate(loader):
         optimizer.zero_grad()
+        data, label, coords = unpack_wsi_batch(batch, device)
 
         Y_region = label [:, 0]
         Y_region = convert_label(Y_region, region_list) 
@@ -229,7 +242,7 @@ def train_loop(args, epoch, model, loader, optimizer,
         
         #TODO:
         # logits, Y_prob, Y_hat, _, addtional_dict = model(data, label=Y_region, instance_eval=True)
-        logits, Y_hat, addtional_dict = model(data, label=Y_region, instance_eval=True)
+        logits, Y_hat, addtional_dict = model(data, h_coor=coords, label=Y_region, instance_eval=True)
         lasso_loss, Y_region_logits, Y_region_prob = addtional_dict['lasso_loss'], addtional_dict['Y_region_logits'], addtional_dict['Y_region_prob']
         #TODO: multi-label use Y_hat 
         binary_logits[batch_idx] = logits.detach().cpu().numpy()
@@ -380,7 +393,8 @@ def validate(args, cur, epoch, model, loader, n_classes,
     
 
     with torch.no_grad():
-        for batch_idx, (data, label) in enumerate(loader):
+        for batch_idx, batch in enumerate(loader):
+            data, label, coords = unpack_wsi_batch(batch, device)
             
             Y_region = label [:, 0]
             Y_region = convert_label(Y_region, region_list) 
@@ -390,7 +404,7 @@ def validate(args, cur, epoch, model, loader, n_classes,
             # data, label = data.half().cuda(), label.cuda()      
             data = torch.squeeze(data)
 
-            logits, Y_hat, addtional_dict = model(data, label=Y_region, instance_eval=True)
+            logits, Y_hat, addtional_dict = model(data, h_coor=coords, label=Y_region, instance_eval=True)
             lasso_loss, Y_region_logits, Y_region_prob = addtional_dict['lasso_loss'], addtional_dict['Y_region_logits'], addtional_dict['Y_region_prob']
 
             # acc_logger.log(Y_hat, label)
@@ -499,7 +513,8 @@ def summary(args, model, loader, n_classes,region_list=[], if_print=False):
     slide_ids = loader.dataset.slide_data['slide_id']
     patient_results = {}
 
-    for batch_idx, (data, label) in enumerate(loader):
+    for batch_idx, batch in enumerate(loader):
+        data, label, coords = unpack_wsi_batch(batch, device)
         Y_region = label [:, 0]
         Y_region = convert_label(Y_region, region_list) 
         Y_region = Y_region.to(device).to(torch.int64)
@@ -510,7 +525,7 @@ def summary(args, model, loader, n_classes,region_list=[], if_print=False):
 
         slide_id = slide_ids.iloc[batch_idx]
         with torch.no_grad():
-            logits, Y_hat, addtional_dict = model(data, label=Y_region, instance_eval=False)
+            logits, Y_hat, addtional_dict = model(data, h_coor=coords, label=Y_region, instance_eval=False)
             lasso_loss, Y_region_logits, Y_region_prob = addtional_dict['lasso_loss'], addtional_dict['Y_region_logits'], addtional_dict['Y_region_prob']
         # acc_logger.log(Y_hat, label)
         error = calculate_error_for_ml(Y_hat, label)

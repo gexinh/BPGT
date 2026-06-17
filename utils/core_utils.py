@@ -18,7 +18,6 @@ from sklearn.preprocessing import label_binarize
 from sklearn.preprocessing import Binarizer
 from sklearn.metrics import roc_auc_score, roc_curve, f1_score, classification_report, accuracy_score
 from sklearn.metrics import auc as calc_auc
-from sklearn.metrics import f1_micro as calc_auc
 
 
 class EarlyStopping:
@@ -88,6 +87,12 @@ def train(datasets, cur, args):
     """ loda data
     """
     train_split, val_split, test_split = datasets   # what is the construction?
+    if args.model_type == 'att_ml':
+        args = model_selection(args)
+        if getattr(args, 'requires_coords', False):
+            for split in datasets:
+                if split is not None:
+                    split.use_h5 = True
    
     if args.model_type != 'att_ml':
         neg_set = []
@@ -169,7 +174,8 @@ def train(datasets, cur, args):
         # model = GeneTree(**model_dict, loss_fn)
     
     elif args.model_type == 'att_ml':
-        args.adj = args.adj.to('cuda')
+        args.adj = args.adj.to(device)
+        args.un_adj = args.un_adj.to(device)
 
         # for region segmentation
         from topk.svm import SmoothTop1SVM
@@ -187,7 +193,7 @@ def train(datasets, cur, args):
                 "model_size": args.model_size, 'k_sample': args.k_sample, 
                 'dropout_rate':args.dropout_rate,
                 "num_layers_decoder":args.decoder_layer,
-                "gcn": args.gcn,
+                "graph_connect": getattr(args, 'graph_connect', getattr(args, 'gcn', 'forward')),
                 "agg_method": args.agg_method,
                 "num_layers_encoder": args.encoder_layer,
                 "region_cls":args.region_cls,
@@ -202,7 +208,7 @@ def train(datasets, cur, args):
         from model.model_exp import model_markets
         model = model_markets(**model_dict)
 
-        model = model.cuda()
+        model = model.to(device)
         model.relocate()
     
     #TODO: multi-GPU
@@ -282,9 +288,9 @@ def train(datasets, cur, args):
 
         """ initialize loss
         """
-        from utils.utils import comparative_multi_label_loss
+        from utils.utils import ComparativeMultiLabelLoss
 
-        loss_fn = comparative_multi_label_loss(margin=4.0)
+        loss_fn = ComparativeMultiLabelLoss(positive_temperature=4.0, negative_temperature=1.0)
 
 
         if args.mode == 'train':
